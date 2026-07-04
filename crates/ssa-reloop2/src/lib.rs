@@ -57,15 +57,12 @@ where
     F: Func,
     F::Block: Ord + Clone,
 {
-    eprintln!("[ssa-reloop2] go called");
     let mut rpo = postorder(f);
-    eprintln!("[ssa-reloop2] postorder done: {} blocks", rpo.len());
     rpo.reverse(); // entry is rpo[0]
 
     assert!(!rpo.is_empty(), "CFG has no reachable blocks");
 
     let idom = domtree(f);
-    eprintln!("[ssa-reloop2] domtree done");
 
     // Predecessor map for efficient loop-body computation.
     let mut pred_map: BTreeMap<F::Block, Vec<F::Block>> = BTreeMap::new();
@@ -74,7 +71,6 @@ where
             pred_map.entry(t.block()).or_default().push(a.clone());
         }
     }
-    eprintln!("[ssa-reloop2] pred_map done");
 
     // Back edges: (a→b) is a back edge iff b dominates a.
     let mut back_edges: BTreeSet<(F::Block, F::Block)> = BTreeSet::new();
@@ -116,8 +112,6 @@ where
         loop_body.insert(header.clone(), body);
     }
 
-    eprintln!("[ssa-reloop2] rpo={} back_edges={} headers={}", rpo.len(), back_edges.len(), loop_headers.len());
-
     let mut next_id: u32 = 0;
     build::<F>(
         &rpo,
@@ -125,6 +119,7 @@ where
         &back_edges,
         &loop_headers,
         &loop_body,
+        &pred_map,
         &[],
         &mut next_id,
         f,
@@ -143,6 +138,7 @@ fn build<F: Func<Block: Ord + Clone>>(
     back_edges: &BTreeSet<(F::Block, F::Block)>,
     loop_headers: &BTreeSet<F::Block>,
     loop_body: &BTreeMap<F::Block, BTreeSet<F::Block>>,
+    pred_map: &BTreeMap<F::Block, Vec<F::Block>>,
     loop_stack: &[(F::Block, u32)], // innermost first
     next_id: &mut u32,
     f: &F,
@@ -161,24 +157,37 @@ fn build<F: Func<Block: Ord + Clone>>(
         *next_id += 1;
 
         let body = loop_body.get(&b).expect("header has loop body");
-        // Last index in rpo_slice that belongs to the loop body.
-        let body_end = rpo_slice
-            .iter()
-            .rposition(|blk| body.contains(blk))
-            .unwrap_or(0);
-
-        let body_slice = &rpo_slice[..=body_end];
-        let rest = &rpo_slice[body_end + 1..];
+        // Partition `rpo_slice` into the loop's own body and everything else, filtering
+        // by actual `loop_body` membership rather than taking a contiguous range.
+        //
+        // A contiguous `rpo_slice[..=last_body_pos]` range is unsound: postorder can
+        // interleave blocks that are *not* part of this loop between the loop's
+        // header/middle and its latch (the block whose back edge closes the loop) —
+        // e.g. an entirely unrelated sibling branch that happens to sort between them.
+        // Slicing by position would then silently pull those unrelated blocks into the
+        // loop's own body, corrupting both halves: the loop body gains dead weight it
+        // doesn't dominate, and — more seriously — the latch itself can end up *outside*
+        // its own loop's body slice, so anything the latch still needs to do gets
+        // processed as if it were ordinary post-loop code. Since the latch's only
+        // purpose is to jump back to the header, that misplaced code ends up emitting a
+        // `continue`/`break` to a label that doesn't lexically enclose it — a hard
+        // compile error in the target language, not just a subtly wrong result.
+        let body_slice: Vec<F::Block> =
+            rpo_slice.iter().filter(|blk| body.contains(blk)).cloned().collect();
+        let rest: Vec<F::Block> =
+            rpo_slice.iter().filter(|blk| !body.contains(blk)).cloned().collect();
 
         let mut new_stack: Vec<(F::Block, u32)> = Vec::with_capacity(loop_stack.len() + 1);
         new_stack.push((b.clone(), loop_id));
         new_stack.extend_from_slice(loop_stack);
 
-        let inner =
-            build::<F>(body_slice, idom, back_edges, loop_headers, loop_body, &new_stack, next_id, f)
-                .expect("loop body slice is non-empty");
-        let next =
-            build::<F>(rest, idom, back_edges, loop_headers, loop_body, loop_stack, next_id, f);
+        let inner = build::<F>(
+            &body_slice, idom, back_edges, loop_headers, loop_body, pred_map, &new_stack, next_id, f,
+        )
+        .expect("loop body slice is non-empty");
+        let next = build::<F>(
+            &rest, idom, back_edges, loop_headers, loop_body, pred_map, loop_stack, next_id, f,
+        );
 
         return Some(Box::new(StructuredBlock::Loop(LoopBlock {
             loop_id,
@@ -227,8 +236,9 @@ fn build<F: Func<Block: Ord + Clone>>(
         || (fwd_in_slice.len() == 1 && rpo_slice.get(1) == fwd_in_slice.first());
 
     if is_fallthrough {
-        let next =
-            build::<F>(&rpo_slice[1..], idom, back_edges, loop_headers, loop_body, loop_stack, next_id, f);
+        let next = build::<F>(
+            &rpo_slice[1..], idom, back_edges, loop_headers, loop_body, pred_map, loop_stack, next_id, f,
+        );
         return Some(Box::new(StructuredBlock::Simple(SimpleBlock {
             label: b,
             branches,
@@ -238,26 +248,65 @@ fn build<F: Func<Block: Ord + Clone>>(
     }
 
     // Conditional / multi-way branch: emit a Multiple block.
+    //
+    // Partition `after` into each fwd_succ's own dominated region ("branch_region": every
+    // block owned by *some* fwd_succ) versus the genuine reconverge point ("tail": blocks
+    // owned by none, i.e. reachable other than exclusively through one specific arm) —
+    // by dominance, not by rpo position. A single positional cutoff (`after[..r]` /
+    // `after[r..]`) is unsound: postorder can interleave one arm's descendants with
+    // another's (or with its own loop's latch), so any single "everything before this
+    // index is a branch, everything after is the tail" split can silently exclude blocks
+    // that dominance says truly belong to a branch — including, in the loop case, the
+    // very latch that needs to close it, which then gets emitted as ordinary tail code
+    // instead of loop-body code, producing a `continue`/`break` outside its own loop.
     let after = &rpo_slice[1..];
-    let r = find_reconverge::<F>(after, &fwd_in_slice, idom);
-    // after[..r] = branch regions, after[r..] = tail (reconverge + continuation)
-    let branch_region = &after[..r];
-    let tail = &after[r..];
+    // A fwd_succ `s` genuinely, exclusively owns itself only if every OTHER predecessor
+    // it has (besides `b`, the block making this very branch) is itself dominated by `s`
+    // — i.e. any extra incoming edge is an internal one from `s`'s own subtree (like a
+    // nested loop's back edge), not an external merge from a sibling branch. Dominance
+    // alone can't distinguish this for `blk == s` since every block trivially dominates
+    // itself: without this check, a block that's *also* reachable from another fwd_succ
+    // (e.g. the code after an `if`/loop that both branches eventually flow into) gets
+    // wrongly treated as exclusive to whichever branch happens to name it directly,
+    // instead of being recognized as the shared reconverge point. Concretely, that
+    // wrongly turns it into its own `switch` case sitting alongside the loop's case —
+    // and since a JS `switch` never re-dispatches after committing to a case, cff
+    // transitioning to that value from *inside* the loop's own case never reaches it.
+    let is_exclusive_fwd_succ = |s: &F::Block| -> bool {
+        pred_map
+            .get(s)
+            .into_iter()
+            .flatten()
+            .all(|p| p == &b || dominates::<F>(idom, Some(s.clone()), Some(p.clone())))
+    };
+    let owned = |blk: &F::Block| -> bool {
+        fwd_in_slice.iter().any(|s| {
+            if !dominates::<F>(idom, Some(s.clone()), Some(blk.clone())) {
+                return false;
+            }
+            blk != s || is_exclusive_fwd_succ(s)
+        })
+    };
+    let branch_region: Vec<F::Block> = after.iter().filter(|blk| owned(blk)).cloned().collect();
+    let tail: Vec<F::Block> = after.iter().filter(|blk| !owned(blk)).cloned().collect();
+    let fwd_in_slice: Vec<F::Block> = fwd_in_slice.iter().filter(|s| owned(s)).cloned().collect();
 
     let handled = partition_branches::<F>(
-        branch_region,
+        &branch_region,
         &fwd_in_slice,
         idom,
         back_edges,
         loop_headers,
         loop_body,
+        pred_map,
         loop_stack,
         next_id,
         f,
     );
 
-    let next =
-        build::<F>(tail, idom, back_edges, loop_headers, loop_body, loop_stack, next_id, f);
+    let next = build::<F>(
+        &tail, idom, back_edges, loop_headers, loop_body, pred_map, loop_stack, next_id, f,
+    );
 
     Some(Box::new(StructuredBlock::Simple(SimpleBlock {
         label: b,
@@ -267,55 +316,16 @@ fn build<F: Func<Block: Ord + Clone>>(
     })))
 }
 
-/// Returns the index R in `after` where the branches reconverge.
-///
-/// `after[..R]` is the union of all branch regions; `after[R..]` is the tail
-/// that runs unconditionally after the Multiple block.
-///
-/// Rule:
-///   * A direct successor (fwd_succ entry) always belongs to some branch region —
-///     skip it during the scan.
-///   * A non-entry block belongs to the branch region iff at least one fwd_succ
-///     *strictly* dominates it (i.e., the only path to it goes through that fwd_succ).
-///   * The reconverge is the first block that neither is a direct successor nor is
-///     strictly dominated by any single fwd_succ.
-///   * If all non-entry blocks are owned (e.g., a loop body dominates its own exit),
-///     fall back to treating the *last* direct successor in RPO order as the
-///     reconverge — its branch region is empty, so it runs unconditionally after
-///     the others.
-fn find_reconverge<F: Func<Block: Ord + Clone>>(
-    after: &[F::Block],
-    fwd_succs: &[F::Block],
-    idom: &BTreeMap<Option<F::Block>, F::Block>,
-) -> usize {
-    let fwd_set: BTreeSet<F::Block> = fwd_succs.iter().cloned().collect();
-
-    // Phase 1: first non-entry block not strictly dominated by any entry.
-    for (i, b) in after.iter().enumerate() {
-        if fwd_set.contains(b) {
-            continue; // entries belong to their own branch, skip for reconverge scan
-        }
-        let strictly_owned = fwd_succs
-            .iter()
-            .any(|s| s != b && dominates::<F>(idom, Some(s.clone()), Some(b.clone())));
-        if !strictly_owned {
-            return i;
-        }
-    }
-
-    // Phase 2: every non-entry block is strictly dominated by some entry (e.g.
-    // all blocks between entry and a back-edge form a dominated chain).  The
-    // last direct-successor entry has an empty branch region and acts as the
-    // reconverge point.
-    if let Some(last) = after.iter().rposition(|b| fwd_set.contains(b)) {
-        return last;
-    }
-
-    after.len()
-}
-
 /// Assigns each block in `branch_region` to the fwd_succ that dominates it,
 /// then recursively builds each handled block.
+///
+/// Ownership is decided by dominance (`s` owns `blk` iff `s` dominates `blk`), *not* by
+/// position within `branch_region` — a contiguous `branch_region[start..end]` range
+/// (keyed by two fwd_succs' positions) is unsound whenever postorder interleaves one
+/// fwd_succ's descendants with another's, e.g. a loop whose latch happens to sort after
+/// an unrelated sibling branch's blocks. Filtering by actual ownership keeps each
+/// fwd_succ's full dominated region intact regardless of where its members land in rpo
+/// order — the same fix applied to the loop-header body/rest split in `build`.
 fn partition_branches<F: Func<Block: Ord + Clone>>(
     branch_region: &[F::Block],
     fwd_succs: &[F::Block], // sorted by RPO position
@@ -323,24 +333,23 @@ fn partition_branches<F: Func<Block: Ord + Clone>>(
     back_edges: &BTreeSet<(F::Block, F::Block)>,
     loop_headers: &BTreeSet<F::Block>,
     loop_body: &BTreeMap<F::Block, BTreeSet<F::Block>>,
+    pred_map: &BTreeMap<F::Block, Vec<F::Block>>,
     loop_stack: &[(F::Block, u32)],
     next_id: &mut u32,
     f: &F,
 ) -> Vec<HandledBlock<F::Block>> {
     fwd_succs
         .iter()
-        .enumerate()
-        .map(|(idx, s)| {
-            // Region for s: from s's position in branch_region to the next succ's position (or end).
-            let start = branch_region.iter().position(|x| x == s).unwrap_or(branch_region.len());
-            let end = fwd_succs
-                .get(idx + 1)
-                .and_then(|next_s| branch_region.iter().position(|x| x == next_s))
-                .unwrap_or(branch_region.len());
-
-            let region = &branch_region[start..end];
-            let inner = build::<F>(region, idom, back_edges, loop_headers, loop_body, loop_stack, next_id, f)
-                .unwrap_or_else(|| {
+        .map(|s| {
+            let region: Vec<F::Block> = branch_region
+                .iter()
+                .filter(|blk| dominates::<F>(idom, Some(s.clone()), Some((*blk).clone())))
+                .cloned()
+                .collect();
+            let inner = build::<F>(
+                &region, idom, back_edges, loop_headers, loop_body, pred_map, loop_stack, next_id, f,
+            )
+            .unwrap_or_else(|| {
                     // Empty region — emit a bare Simple with no body.
                     // This happens when the branch jumps directly to the reconverge point.
                     Box::new(StructuredBlock::Simple(SimpleBlock {
