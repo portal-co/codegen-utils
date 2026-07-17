@@ -1,0 +1,12 @@
+[package]
+name = "portal-jit-host-names"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+description = "Safe, generic host property-name resolution for generated JavaScript"
+
+[features]
+default = ["alloc"]
+alloc = []
+
+[dependencies]

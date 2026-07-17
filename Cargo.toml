@@ -13,6 +13,7 @@ members = [
     "crates/register-machine-traits",
     "crates/tac-traits",
     "crates/onion",
+    "crates/host-method-names",
 ] # , "ssa-trace"
 resolver = "2"
 

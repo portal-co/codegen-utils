@@ -9,6 +9,15 @@ The crates are designed to be composable via Rust's trait system. Most core
 crates are `#![no_std]` compatible (requiring only `alloc`). The workspace
 uses Cargo's resolver v2.
 
+## JIT host-property names
+
+The workspace also contains [`portal-jit-host-names`](crates/host-method-names/README.md),
+a dependency-free `no_std + alloc` helper for safely rendering configurable
+host-property accesses in generated JavaScript. It is generic over each
+consumer's `Display`-backed semantic key type, so it does not depend on
+WSDOM, Vane, or Jade. See its crate README for the resolver and validation
+contract.
+
 ---
 
 ## Workspace members
