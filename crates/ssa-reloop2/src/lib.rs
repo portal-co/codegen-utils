@@ -83,8 +83,7 @@ where
         }
     }
 
-    let loop_headers: BTreeSet<F::Block> =
-        back_edges.iter().map(|(_, h)| h.clone()).collect();
+    let loop_headers: BTreeSet<F::Block> = back_edges.iter().map(|(_, h)| h.clone()).collect();
 
     // Loop body of header H: all blocks dominated by H that can reach H via a back edge.
     let mut loop_body: BTreeMap<F::Block, BTreeSet<F::Block>> = BTreeMap::new();
@@ -172,21 +171,43 @@ fn build<F: Func<Block: Ord + Clone>>(
         // purpose is to jump back to the header, that misplaced code ends up emitting a
         // `continue`/`break` to a label that doesn't lexically enclose it — a hard
         // compile error in the target language, not just a subtly wrong result.
-        let body_slice: Vec<F::Block> =
-            rpo_slice.iter().filter(|blk| body.contains(blk)).cloned().collect();
-        let rest: Vec<F::Block> =
-            rpo_slice.iter().filter(|blk| !body.contains(blk)).cloned().collect();
+        let body_slice: Vec<F::Block> = rpo_slice
+            .iter()
+            .filter(|blk| body.contains(blk))
+            .cloned()
+            .collect();
+        let rest: Vec<F::Block> = rpo_slice
+            .iter()
+            .filter(|blk| !body.contains(blk))
+            .cloned()
+            .collect();
 
         let mut new_stack: Vec<(F::Block, u32)> = Vec::with_capacity(loop_stack.len() + 1);
         new_stack.push((b.clone(), loop_id));
         new_stack.extend_from_slice(loop_stack);
 
         let inner = build::<F>(
-            &body_slice, idom, back_edges, loop_headers, loop_body, pred_map, &new_stack, next_id, f,
+            &body_slice,
+            idom,
+            back_edges,
+            loop_headers,
+            loop_body,
+            pred_map,
+            &new_stack,
+            next_id,
+            f,
         )
         .expect("loop body slice is non-empty");
         let next = build::<F>(
-            &rest, idom, back_edges, loop_headers, loop_body, pred_map, loop_stack, next_id, f,
+            &rest,
+            idom,
+            back_edges,
+            loop_headers,
+            loop_body,
+            pred_map,
+            loop_stack,
+            next_id,
+            f,
         );
 
         return Some(Box::new(StructuredBlock::Loop(LoopBlock {
@@ -227,8 +248,11 @@ fn build<F: Func<Block: Ord + Clone>>(
     }
 
     // Sort forward in-slice successors by their position in this slice.
-    let pos: BTreeMap<F::Block, usize> =
-        rpo_slice.iter().enumerate().map(|(i, b)| (b.clone(), i)).collect();
+    let pos: BTreeMap<F::Block, usize> = rpo_slice
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.clone(), i))
+        .collect();
     fwd_in_slice.sort_by_key(|b| pos[b]);
 
     // Simple fallthrough: zero or one forward successor that is the next block.
@@ -237,7 +261,15 @@ fn build<F: Func<Block: Ord + Clone>>(
 
     if is_fallthrough {
         let next = build::<F>(
-            &rpo_slice[1..], idom, back_edges, loop_headers, loop_body, pred_map, loop_stack, next_id, f,
+            &rpo_slice[1..],
+            idom,
+            back_edges,
+            loop_headers,
+            loop_body,
+            pred_map,
+            loop_stack,
+            next_id,
+            f,
         );
         return Some(Box::new(StructuredBlock::Simple(SimpleBlock {
             label: b,
@@ -305,13 +337,23 @@ fn build<F: Func<Block: Ord + Clone>>(
     );
 
     let next = build::<F>(
-        &tail, idom, back_edges, loop_headers, loop_body, pred_map, loop_stack, next_id, f,
+        &tail,
+        idom,
+        back_edges,
+        loop_headers,
+        loop_body,
+        pred_map,
+        loop_stack,
+        next_id,
+        f,
     );
 
     Some(Box::new(StructuredBlock::Simple(SimpleBlock {
         label: b,
         branches,
-        immediate: Some(Box::new(StructuredBlock::Multiple(MultipleBlock { handled }))),
+        immediate: Some(Box::new(StructuredBlock::Multiple(MultipleBlock {
+            handled,
+        }))),
         next,
     })))
 }
@@ -347,18 +389,26 @@ fn partition_branches<F: Func<Block: Ord + Clone>>(
                 .cloned()
                 .collect();
             let inner = build::<F>(
-                &region, idom, back_edges, loop_headers, loop_body, pred_map, loop_stack, next_id, f,
+                &region,
+                idom,
+                back_edges,
+                loop_headers,
+                loop_body,
+                pred_map,
+                loop_stack,
+                next_id,
+                f,
             )
             .unwrap_or_else(|| {
-                    // Empty region — emit a bare Simple with no body.
-                    // This happens when the branch jumps directly to the reconverge point.
-                    Box::new(StructuredBlock::Simple(SimpleBlock {
-                        label: s.clone(),
-                        branches: BTreeMap::new(),
-                        immediate: None,
-                        next: None,
-                    }))
-                });
+                // Empty region — emit a bare Simple with no body.
+                // This happens when the branch jumps directly to the reconverge point.
+                Box::new(StructuredBlock::Simple(SimpleBlock {
+                    label: s.clone(),
+                    branches: BTreeMap::new(),
+                    immediate: None,
+                    next: None,
+                }))
+            });
 
             HandledBlock {
                 labels: vec![s.clone()],
