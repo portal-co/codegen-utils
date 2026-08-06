@@ -4,9 +4,10 @@ use alloc::{
     vec::Vec,
 };
 use arena_traits::{Arena, IndexAlloc, IndexIter};
-use cfg_traits::{Block as CFGBlock, Func as CFGFunc, Target as CFGTarget, Term as CFGTerm};
+use cfg_traits::{Block as CFGBlock, Target as CFGTarget, Term as CFGTerm};
 use core::{hash::Hash, ops::Index};
-use ssa_traits::{Block, HasValues, Target, Term, TypedBlock, TypedFunc};
+use ssa_traits::{Block, HasValues, TypedBlock, TypedFunc};
+use crate::maxssa::{DefaultPolicy, MaxSsaConfig};
 pub trait RedFunc:
     TypedFunc<
     Block: Ord + Hash + Clone,
@@ -79,17 +80,17 @@ impl<F: RedFunc> Reducifier<F> {
                     .find_map(|(a, b)| if *b == succ { Some(a) } else { None })
                     .unwrap();
                 if succ_rpo <= rpo {
+                    self.blocks
+                        .entry(succ.clone())
+                        .or_insert_with(Default::default)
+                        .is_header = true;
                     for i in succ_rpo..=rpo {
                         let b = rpo_[i].clone();
                         self.blocks
-                            .entry(b.clone())
+                            .entry(b)
                             .or_insert_with(Default::default)
                             .headers
                             .insert(succ.clone());
-                        self.blocks
-                            .entry(b)
-                            .or_insert_with(Default::default)
-                            .is_header = true;
                     }
                 }
             }
@@ -175,29 +176,40 @@ impl<F: RedFunc> Reducifier<F> {
         // Now, in the irreducible case, "elaborate" the CFG.
         // First do limited conversion to max-SSA to fix up references
         // across contexts.
-        // let mut cut_blocks = BTreeSet::default();
-        // for (block, data) in body.blocks().iter().map(|a|(a.clone(),&body.blocks()[a]))  {
-        //     for &succ in &data.succs {
-        //         // Loop exits
-        //         for header in &self.blocks[block].headers {
-        //             if !self.blocks[succ].headers.contains(header)
-        //                 && irreducible_headers.contains(header)
-        //             {
-        //                 log::trace!("cut-block at loop exit: {}", succ);
-        //                 cut_blocks.insert(succ);
-        //             }
-        //         }
-        //         // Loop side entries
-        //         for header in &self.blocks[succ].headers {
-        //             if !self.blocks[block].headers.contains(header) && *header != succ {
-        //                 log::trace!("cut-block at loop side entry: {}", succ);
-        //                 cut_blocks.insert(succ);
-        //             }
-        //         }
-        //     }
-        // }
-        let mut new_body = body;
-        crate::maxssa::maxssa(new_body);
+        let mut cut_blocks: BTreeSet<F::Block> = BTreeSet::default();
+        for block in body.blocks().iter() {
+            let block_data = self.blocks.get(&block).cloned().unwrap_or_default();
+            let succs = body.blocks()[block.clone()]
+                .term()
+                .targets()
+                .map(|a| a.block())
+                .collect::<BTreeSet<_>>();
+            for succ in &succs {
+                let succ_data = self.blocks.get(succ).cloned().unwrap_or_default();
+                // Loop exits from an irreducible header.
+                for header in &block_data.headers {
+                    if !succ_data.headers.contains(header)
+                        && irreducible_headers.contains(header)
+                    {
+                        cut_blocks.insert(succ.clone());
+                    }
+                }
+                // Loop side entries.
+                for header in &succ_data.headers {
+                    if !block_data.headers.contains(header) && *header != *succ {
+                        cut_blocks.insert(succ.clone());
+                    }
+                }
+            }
+        }
+        let new_body = body;
+        crate::maxssa::run(
+            new_body,
+            &DefaultPolicy::new(),
+            MaxSsaConfig {
+                cut_blocks: Some(cut_blocks),
+            },
+        );
         // let cfg = CFGInfo::new(&new_body);
         // crate::passes::maxssa::run(&mut new_body, Some(cut_blocks), &cfg);
         // crate::passes::resolve_aliases::run(&mut new_body);

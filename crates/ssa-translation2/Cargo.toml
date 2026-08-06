@@ -1,0 +1,16 @@
+[package]
+name = "ssa-translation2"
+version = "0.2.0"
+edition = "2021"
+license = "CC0-1.0"
+description = "New SSA-to-SSA translation framework with lazy-transform hooks"
+
+[dependencies]
+anyhow = { version = "1.0", default-features = false }
+arena-traits = "0.2.3"
+cfg-traits = { version = "0.2.0-alpha.0", path = "../cfg-traits" }
+ssa-traits = { version = "0.2.0-alpha.0", path = "../ssa-traits" }
+portal-lazy-transform = { path = "../../../portal-lazy-transform" }
+
+[features]
+std = ["anyhow/std", "ssa-traits/std"]

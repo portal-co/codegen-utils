@@ -1,6 +1,6 @@
 use alloc::vec;
 use alloc::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     vec::Vec,
 };
 use cfg_traits::{Block, Func, Target, Term};

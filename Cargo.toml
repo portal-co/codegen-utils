@@ -3,6 +3,7 @@ members = [
     "crates/ssa-traits",
     "crates/ssa-impls",
     "crates/ssa-translation",
+    "crates/ssa-translation2",
     "crates/ssa-reloop",
     "crates/ssa-reloop2",
     "crates/ssa-cc",
