@@ -115,6 +115,26 @@ pub fn maxssa<
     run(f, &DefaultPolicy::new(), MaxSsaConfig::default());
 }
 
+/// Run max-SSA on `f` with a custom policy and an optional explicit cut set.
+///
+/// `cut_blocks` denotes the blocks at which a cross-block use must become a
+/// block parameter. `None` retains full max-SSA behavior; callers such as a
+/// reducifier can provide the smaller set of control-flow cut points.
+pub fn run_with_cut_blocks<
+    F: TypedFunc<
+        Block: Ord + Hash + Clone,
+        Value: Hash + Clone + Ord,
+        Values: Arena<F::Value, Output: Clone>,
+        Blocks: Arena<F::Block, Output: Block<F, Terminator: Clone>>,
+    >,
+>(
+    body: &mut F,
+    policy: &impl MaxSsaPolicy<F>,
+    cut_blocks: Option<BTreeSet<F::Block>>,
+) {
+    run(body, policy, MaxSsaConfig { cut_blocks });
+}
+
 /// Run max-SSA on `f` with a custom policy and configuration.
 pub fn run<
     F: TypedFunc<
